@@ -4,22 +4,30 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings as AndroidSettings
+import android.util.Size
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,21 +38,29 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.FlashlightOff
 import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,7 +75,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -68,8 +86,11 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -79,10 +100,13 @@ import rocks.myburgh.bokyqr.gallery.GalleryLoader
 import rocks.myburgh.bokyqr.scan.QrAnalyzer
 import rocks.myburgh.bokyqr.scan.ScanViewModel
 import rocks.myburgh.bokyqr.scanner.BarcodeDecoder
-import rocks.myburgh.bokyqr.scanner.DecodedQr
+import rocks.myburgh.bokyqr.scanner.DecodedBarcode
 import rocks.myburgh.bokyqr.scanner.createBarcodeDecoder
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.min
@@ -95,8 +119,14 @@ import kotlin.math.min
  * is handed to `:core.PayloadPolicy`; the resulting decision is what the result sheet acts on.
  */
 @Composable
-fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
+fun CameraScreen(
+    viewModel: ScanViewModel,
+    onOpenSettings: () -> Unit,
+    onOpenGenerator: () -> Unit,
+    onOpenHistory: () -> Unit,
+) {
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
@@ -146,16 +176,17 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
     // Geometry of the most recent decoded frame, held only so the overlay can draw a border
     // around the code. The analyzer runs on a camera-owned thread, so every update lands here
     // through the main-thread Handler.
-    var tracked by remember { mutableStateOf<DecodedQr?>(null) }
+    var tracked by remember { mutableStateOf<DecodedBarcode?>(null) }
+    var showBatchSheet by remember { mutableStateOf(false) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val analyzer = remember {
         QrAnalyzer(
-            onPayload = { payload -> viewModel.onPayload(payload) },
+            onPayload = { payload, format -> viewModel.onPayload(payload, format) },
             onFrameDecoded = { decoded ->
                 mainHandler.post {
                     // A stale frame that raced the sheet opening is dropped: while the sheet is
                     // up, the border belongs to the paused analyzer, not the camera.
-                    if (!viewModel.sheetVisible) tracked = decoded
+                    if (!viewModel.sheetVisible && !showBatchSheet) tracked = decoded
                 }
             },
         )
@@ -167,21 +198,64 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
 
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
+    val cameraRef = remember { AtomicReference<Camera?>(null) }
+    val autoZoomAllowed = remember { AtomicBoolean(true) }
+    var useFrontCamera by remember { mutableStateOf(false) }
+    var hasBothCameras by remember { mutableStateOf(false) }
     var torchOn by remember { mutableStateOf(false) }
     var torchAvailable by remember { mutableStateOf(false) }
+    var zoomRatio by remember { mutableFloatStateOf(1f) }
+    var minZoom by remember { mutableFloatStateOf(1f) }
+    var maxZoom by remember { mutableFloatStateOf(1f) }
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var focusTapCounter by remember { mutableIntStateOf(0) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var decoder by remember { mutableStateOf<BarcodeDecoder?>(null) }
+    var decoderFailed by remember { mutableStateOf(false) }
+    val disposed = remember { AtomicBoolean(false) }
 
-    // The decoder is built off the main thread. On the play flavor BarcodeScanning.getClient() does
-    // real work, and a decoder that throws while the model is unavailable would otherwise take the
-    // whole composition down with it.
+    // The decoder is built off the main thread in parallel with camera binding, so the live
+    // viewfinder opens instantaneously.
     LaunchedEffect(context) {
-        val created = withContext(Dispatchers.Default) {
-            runCatching { createBarcodeDecoder(context) }
-        }.getOrElse { error ->
-            cameraError = "The barcode scanner could not be started on this device."
+        val created = withContext(NonCancellable + Dispatchers.Default) {
+            runCatching {
+                val built = createBarcodeDecoder(context) { suggestedRatio ->
+                    if (!suggestedRatio.isFinite() || !autoZoomAllowed.get()) {
+                        false
+                    } else {
+                        val activeNow = cameraRef.get() ?: return@createBarcodeDecoder false
+                        val immediateState = activeNow.cameraInfo.zoomState.value
+                        if (immediateState != null && immediateState.maxZoomRatio <= immediateState.minZoomRatio) {
+                            return@createBarcodeDecoder false
+                        }
+                        mainHandler.post {
+                            val activeCamera = cameraRef.get() ?: return@post
+                            if (!autoZoomAllowed.get()) return@post
+                            val currentState = activeCamera.cameraInfo.zoomState.value
+                            val minZ = currentState?.minZoomRatio ?: 1f
+                            val maxZ = min(currentState?.maxZoomRatio ?: 5f, 5f)
+                            if (maxZ <= minZ) return@post
+                            val clamped = suggestedRatio.coerceIn(minZ, maxZ)
+                            activeCamera.cameraControl.setZoomRatio(clamped)
+                        }
+                        true
+                    }
+                }
+                if (disposed.get()) {
+                    runCatching { built.close() }
+                    null
+                } else {
+                    built
+                }
+            }
+        }.getOrElse {
+            if (!disposed.get()) {
+                decoderFailed = true
+                cameraError = "The barcode scanner could not be started on this device."
+            }
             null
         }
+        if (created == null) return@LaunchedEffect
         decoder = created
         analyzer.setDecoder(created)
     }
@@ -190,6 +264,8 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
         onDispose {
             // Order matters: stop frames, drain the frames already queued, then release the decoder.
             // Closing it while an analyze() is still inside Tasks.await(...) races the scanner.
+            disposed.set(true)
+            cameraRef.set(null)
             runCatching { cameraProvider?.unbindAll() }
             camera = null
             cameraProvider = null
@@ -211,10 +287,10 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
         }
     }
 
-    LaunchedEffect(hasPermission, lifecycleOwner, decoder) {
-        // Nothing binds until a decoder exists: binding an analysis stream whose decoder is null
-        // would burn frames decoding nothing.
-        if (decoder == null || !hasPermission) return@LaunchedEffect
+    // Bind camera preview + analysis immediately once permission is granted, without waiting for
+    // decoder initialization.
+    LaunchedEffect(hasPermission, lifecycleOwner, useFrontCamera) {
+        if (!hasPermission) return@LaunchedEffect
         val provider = suspendCancellableCoroutine<ProcessCameraProvider> { cont ->
             val future = ProcessCameraProvider.getInstance(context)
             future.addListener(
@@ -229,55 +305,146 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
             )
         }
         cameraProvider = provider
+        val hasBack = runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false)
+        val hasFront = runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
+        hasBothCameras = hasBack && hasFront
+
+        val selector = when {
+            useFrontCamera && hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
+            hasBack -> CameraSelector.DEFAULT_BACK_CAMERA
+            hasFront -> CameraSelector.DEFAULT_FRONT_CAMERA
+            else -> {
+                cameraError = "This device has no camera that BokyQR can use."
+                return@LaunchedEffect
+            }
+        }
+
         val preview = Preview.Builder().build().also {
             it.setSurfaceProvider(previewView.surfaceProvider)
         }
         val analysis = ImageAnalysis.Builder()
-            // Replaces the deprecated setTargetResolution(Size(1280, 720)): the selector asks for
-            // 16:9 where the camera can and falls back to its best other ratio where it cannot,
-            // instead of asking for an exact pixel size some devices never produce.
             .setResolutionSelector(
                 ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(1280, 720),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                        ),
+                    )
                     .build(),
             )
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .also { it.setAnalyzer(executor, analyzer) }
 
-        // A device with only a front camera still installs this app (camera is required="false"),
-        // so fall back rather than reporting a generic bind failure on it.
-        val selector = when {
-            provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
-            provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
-            else -> {
-                cameraError = "This device has no camera that BokyQR can use."
-                return@LaunchedEffect
-            }
-        }
         try {
             provider.unbindAll()
             val bound = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
             camera = bound
+            cameraRef.set(bound)
             torchAvailable = bound.cameraInfo.hasFlashUnit()
+            if (!torchAvailable) torchOn = false
             bound.cameraControl.enableTorch(torchOn)
+            autoZoomAllowed.set(true)
             cameraError = null
         } catch (_: Exception) {
+            cameraRef.set(null)
+            camera = null
             cameraError = "The camera could not be started on this device."
         }
     }
 
-    // Pause the analyzer while a result sheet is up so a code in front of the camera is not decoded
-    // over and over. Pausing also drops the tracking border: the sheet is what is on screen now.
-    LaunchedEffect(viewModel.sheetVisible) {
-        analyzer.paused = viewModel.sheetVisible
-        if (viewModel.sheetVisible) tracked = null
+    DisposableEffect(camera, lifecycleOwner) {
+        val activeCamera = camera
+        if (activeCamera == null) {
+            onDispose {}
+        } else {
+            val observer = Observer<ZoomState> { state ->
+                zoomRatio = state.zoomRatio
+                minZoom = state.minZoomRatio
+                maxZoom = state.maxZoomRatio
+            }
+            activeCamera.cameraInfo.zoomState.observe(lifecycleOwner, observer)
+            onDispose {
+                activeCamera.cameraInfo.zoomState.removeObserver(observer)
+            }
+        }
+    }
+
+    LaunchedEffect(focusTapCounter) {
+        if (focusTapCounter > 0) {
+            delay(750L)
+            focusTapOffset = null
+        }
+    }
+
+    val analyzerPaused = viewModel.sheetVisible || showBatchSheet
+    var wasPaused by remember { mutableStateOf(false) }
+    LaunchedEffect(analyzerPaused, decoder) {
+        analyzer.paused = analyzerPaused
+        if (analyzerPaused) {
+            tracked = null
+        } else if (wasPaused) {
+            analyzer.reset()
+            autoZoomAllowed.set(true)
+        }
+        wasPaused = analyzerPaused
+        decoder?.setAutoZoomEnabled(!analyzerPaused && autoZoomAllowed.get())
+    }
+
+    LaunchedEffect(viewModel.batchMode) {
+        analyzer.batchMode = viewModel.batchMode
+        if (!viewModel.batchMode) analyzer.reset()
+    }
+
+    LaunchedEffect(viewModel.scanFeedbackCounter) {
+        if (viewModel.scanFeedbackCounter > 0 && viewModel.hapticFeedbackEnabled) {
+            val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.LONG_PRESS
+            }
+            view.performHapticFeedback(constant)
+        }
     }
 
     // Resolved here, not inside the picker callback: a launcher result is not a composable scope.
     val galleryDisabledMessage = stringResource(R.string.gallery_disabled)
     val galleryUnreadableMessage = stringResource(R.string.gallery_unreadable)
     val galleryNoCodeMessage = stringResource(R.string.gallery_no_code)
+
+    suspend fun decodeUriImage(uri: Uri, activeDecoder: BarcodeDecoder) {
+        val bitmap = GalleryLoader.load(context, uri)
+        if (bitmap == null) {
+            viewModel.showNotice(galleryUnreadableMessage)
+            return
+        }
+        val decoded = withContext(Dispatchers.Default) { activeDecoder.decodeStill(bitmap) }
+        if (decoded == null) {
+            viewModel.showNotice(galleryNoCodeMessage)
+        } else {
+            viewModel.onPayload(decoded.payload, decoded.format)
+        }
+    }
+
+    // Handle images shared directly to BokyQR via Android's Share sheet.
+    LaunchedEffect(viewModel.pendingSharedImageUri, decoder, decoderFailed) {
+        val sharedUri = viewModel.pendingSharedImageUri ?: return@LaunchedEffect
+        if (!galleryImportAllowed(viewModel.galleryImportEnabled)) {
+            viewModel.consumeSharedImage()
+            viewModel.showNotice(galleryDisabledMessage)
+            return@LaunchedEffect
+        }
+        if (decoderFailed) {
+            viewModel.consumeSharedImage()
+            viewModel.showNotice(galleryUnreadableMessage)
+            return@LaunchedEffect
+        }
+        val activeDecoder = decoder ?: return@LaunchedEffect
+        viewModel.consumeSharedImage()
+        decodeUriImage(sharedUri, activeDecoder)
+    }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
@@ -289,26 +456,12 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
             viewModel.showNotice(galleryDisabledMessage)
             return@rememberLauncherForActivityResult
         }
-        scope.launch {
-            val bitmap = GalleryLoader.load(context, uri)
-            if (bitmap == null) {
-                viewModel.showNotice(galleryUnreadableMessage)
-                return@launch
-            }
-            val decoded = try {
-                withContext(Dispatchers.Default) { decoder?.decodeStill(bitmap) }
-            } finally {
-                // Recycled whatever happened: an OutOfMemoryError here is the one case where
-                // holding on to a full-size bitmap makes the next frame worse.
-                bitmap.recycle()
-            }
-            val payload = decoded?.payload
-            if (payload == null) {
-                viewModel.showNotice(galleryNoCodeMessage)
-            } else {
-                viewModel.onPayload(payload)
-            }
+        val activeDecoder = decoder
+        if (activeDecoder == null) {
+            viewModel.showNotice(galleryUnreadableMessage)
+            return@rememberLauncherForActivityResult
         }
+        scope.launch { decodeUriImage(uri, activeDecoder) }
     }
 
     var galleryEnabled by remember { mutableStateOf(viewModel.galleryImportEnabled) }
@@ -318,7 +471,34 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (hasPermission) {
-            AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(camera, minZoom, maxZoom) {
+                        detectTransformGestures { _, _, zoomChange, _ ->
+                            val activeCamera = camera ?: return@detectTransformGestures
+                            if (zoomChange != 1f && maxZoom > minZoom) {
+                                autoZoomAllowed.set(false)
+                                decoder?.setAutoZoomEnabled(false)
+                                val current = activeCamera.cameraInfo.zoomState.value?.zoomRatio ?: zoomRatio
+                                val next = (current * zoomChange).coerceIn(minZoom, maxZoom)
+                                activeCamera.cameraControl.setZoomRatio(next)
+                            }
+                        }
+                    }
+                    .pointerInput(camera) {
+                        detectTapGestures { offset ->
+                            val activeCamera = camera ?: return@detectTapGestures
+                            focusTapOffset = offset
+                            focusTapCounter++
+                            val point = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                            val action = FocusMeteringAction.Builder(point).build()
+                            activeCamera.cameraControl.startFocusAndMetering(action)
+                        }
+                    },
+            ) {
+                AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            }
         } else {
             Column(
                 modifier = Modifier.fillMaxSize().padding(32.dp),
@@ -352,9 +532,9 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
         }
 
         // Drawn above the preview and below the controls. The Canvas takes no pointer input, so
-        // the buttons still receive their taps.
+        // the buttons and gestures still receive their events.
         if (hasPermission) {
-            ScanOverlay(tracked)
+            ScanOverlay(tracked, focusTapOffset)
         }
 
         Column(
@@ -363,6 +543,7 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
                 .statusBarsPadding()
                 .fillMaxWidth()
                 .padding(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(
                 modifier = Modifier.align(Alignment.End),
@@ -383,6 +564,35 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
                         )
                     }
                 }
+                if (hasPermission && hasBothCameras) {
+                    IconButton(
+                        onClick = {
+                            torchOn = false
+                            useFrontCamera = !useFrontCamera
+                        },
+                        modifier = Modifier.background(Color.Black.copy(alpha = 0.35f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Cameraswitch,
+                            contentDescription = "Switch camera",
+                            tint = Color.White,
+                        )
+                    }
+                }
+                if (viewModel.historyEnabled) {
+                    IconButton(
+                        onClick = onOpenHistory,
+                        modifier = Modifier.background(Color.Black.copy(alpha = 0.35f), CircleShape),
+                    ) {
+                        Icon(Icons.Filled.History, contentDescription = "History", tint = Color.White)
+                    }
+                }
+                IconButton(
+                    onClick = onOpenGenerator,
+                    modifier = Modifier.background(Color.Black.copy(alpha = 0.35f), CircleShape),
+                ) {
+                    Icon(Icons.Filled.QrCode2, contentDescription = "Create QR code", tint = Color.White)
+                }
                 IconButton(
                     onClick = onOpenSettings,
                     modifier = Modifier.background(Color.Black.copy(alpha = 0.35f), CircleShape),
@@ -392,63 +602,94 @@ fun CameraScreen(viewModel: ScanViewModel, onOpenSettings: () -> Unit) {
             }
             if (hasPermission) {
                 Text(
-                    text = "Point the camera at a QR code",
-                    color = Color.White.copy(alpha = 0.75f),
+                    text = if (viewModel.batchMode) {
+                        "Batch mode: scan multiple codes in sequence"
+                    } else {
+                        "Point the camera at a QR code or barcode"
+                    },
+                    color = Color.White.copy(alpha = 0.8f),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp, start = 16.dp, end = 16.dp),
                     textAlign = TextAlign.Center,
                 )
+                FilterChip(
+                    selected = viewModel.batchMode,
+                    onClick = { viewModel.toggleBatchMode() },
+                    label = {
+                        Text(if (viewModel.batchMode) "Batch ON" else "Batch")
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Color.Black.copy(alpha = 0.45f),
+                        labelColor = Color.White,
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
         }
 
-        if (galleryEnabled && hasPermission) {
-            Button(
-                onClick = {
-                    galleryLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (hasPermission && zoomRatio > minZoom + 0.05f) {
+                Surface(
+                    onClick = {
+                        val resetTarget = 1f.coerceIn(minZoom, max(minZoom, maxZoom))
+                        camera?.cameraControl?.setZoomRatio(resetTarget)
+                        autoZoomAllowed.set(true)
+                        decoder?.setAutoZoomEnabled(true)
+                    },
+                    color = Color.Black.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.1f× · Reset", zoomRatio),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(24.dp),
-            ) {
-                Text("Scan image from gallery")
+                }
+            }
+
+            if (viewModel.batchItems.isNotEmpty()) {
+                Button(onClick = { showBatchSheet = true }) {
+                    Text("${viewModel.batchItems.size} scanned · Review")
+                }
+            }
+
+            if (galleryEnabled) {
+                Button(
+                    onClick = {
+                        galleryLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                ) {
+                    Text("Scan image from gallery")
+                }
+            }
+
+            cameraError?.let { message ->
+                Text(
+                    text = message,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
-
-        cameraError?.let { message ->
-            Text(
-                text = message,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(24.dp),
-                textAlign = TextAlign.Center,
-            )
-        }
     }
 
-    if (viewModel.sheetVisible && viewModel.decision != null) {
-        ResultSheet(
+    if (showBatchSheet) {
+        BatchSheet(
             viewModel = viewModel,
-            onDismiss = {
-                viewModel.dismissSheet()
-                analyzer.reset()
-            },
-            onOpenSettings = onOpenSettings,
-        )
-    }
-
-    viewModel.notice?.let { message ->
-        AlertDialog(
-            onDismissRequest = { viewModel.clearNotice() },
-            confirmButton = {
-                TextButton(onClick = { viewModel.clearNotice() }) { Text("OK") }
-            },
-            text = { Text(message) },
+            onDismiss = { showBatchSheet = false },
         )
     }
 }
@@ -484,7 +725,7 @@ private fun android.content.Context.openAppDetailsSettings() {
 }
 
 /**
- * Draws the tracking border over the camera preview.
+ * Draws the tracking border and optional tap-to-focus ring over the camera preview.
  *
  * The decoder reports corners in the coordinate space of the decoded image, and the preview is
  * FILL_CENTER: the image is scaled uniformly until it covers the view and centred, so the same
@@ -495,9 +736,10 @@ private fun android.content.Context.openAppDetailsSettings() {
  * the camera at a code" rather than showing a stale border.
  */
 @Composable
-private fun ScanOverlay(decoded: DecodedQr?) {
+private fun ScanOverlay(decoded: DecodedBarcode?, focusTap: Offset?) {
     Canvas(modifier = Modifier.fillMaxSize()) {
         val image = decoded
+        var drewTrack = false
         if (image != null && image.imageWidth > 0 && image.imageHeight > 0) {
             val scale = max(size.width / image.imageWidth, size.height / image.imageHeight)
             val dx = (size.width - image.imageWidth * scale) / 2f
@@ -509,8 +751,12 @@ private fun ScanOverlay(decoded: DecodedQr?) {
                     for (point in points.drop(1)) lineTo(point.x, point.y)
                     close()
                 }
-                // Two points or fewer is not a polygon; the caller maps a bounding box to four,
-                // but a decoder is free to report fewer, so box whatever did come back.
+                // 1D barcode decoders (such as ZXing's OneDReader) report the two endpoints of the
+                // scanned row; draw a direct line across the bars rather than a zero-height rect.
+                points.size == 2 -> Path().apply {
+                    moveTo(points[0].x, points[0].y)
+                    lineTo(points[1].x, points[1].y)
+                }
                 points.isNotEmpty() -> Path().apply {
                     addRect(
                         Rect(
@@ -529,10 +775,20 @@ private fun ScanOverlay(decoded: DecodedQr?) {
                     color = Color(0xFF00E676),
                     style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
                 )
-                return@Canvas
+                drewTrack = true
             }
         }
-        drawViewfinder()
+        if (!drewTrack) {
+            drawViewfinder()
+        }
+        focusTap?.let { tap ->
+            drawCircle(
+                color = Color.White.copy(alpha = 0.85f),
+                radius = 28.dp.toPx(),
+                center = tap,
+                style = Stroke(width = 2.dp.toPx()),
+            )
+        }
     }
 }
 

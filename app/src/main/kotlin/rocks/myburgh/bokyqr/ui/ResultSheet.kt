@@ -7,9 +7,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -18,10 +24,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,17 +39,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import rocks.myburgh.bokyqr.core.DisplayReason
 import rocks.myburgh.bokyqr.core.PayloadPolicy
 import rocks.myburgh.bokyqr.core.ScanDecision
+import rocks.myburgh.bokyqr.core.StructuredPayload
+import rocks.myburgh.bokyqr.core.StructuredPayloadParser
+import rocks.myburgh.bokyqr.core.UrlInspector
 import rocks.myburgh.bokyqr.core.confirmBeforeOpen
 import rocks.myburgh.bokyqr.data.Settings
 import rocks.myburgh.bokyqr.handoff.Handoff
 import rocks.myburgh.bokyqr.net.ProviderOutcome
 import rocks.myburgh.bokyqr.scan.ProviderState
 import rocks.myburgh.bokyqr.scan.ScanViewModel
+import rocks.myburgh.bokyqr.scanner.CodeFormat
+
+private const val COPY_FEEDBACK_MILLIS = 1_500L
+private val WarningAmber = Color(0xFFFFC107)
 
 /**
  * The result sheet. It shows what `:core` decided and offers only the actions that decision allows.
@@ -60,13 +81,19 @@ fun ResultSheet(
     onOpenSettings: () -> Unit,
 ) {
     val decision = viewModel.decision ?: return
+    val format = viewModel.scannedFormat
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetProperties = rememberSheetSecureProperties()
     val context = LocalContext.current
     val copy = rememberSecureCopier()
 
     SecureWindow()
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        properties = sheetProperties,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -77,10 +104,121 @@ fun ResultSheet(
         ) {
             when (decision) {
                 is ScanDecision.OpenableUrl ->
-                    OpenableUrlBody(decision, viewModel, context, copy, onOpenSettings)
-                is ScanDecision.Passkey -> PasskeyBody(decision, context, copy)
-                is ScanDecision.DisplayOnly -> DisplayOnlyBody(decision, copy)
+                    OpenableUrlBody(decision, format, viewModel, context, copy, onOpenSettings)
+                is ScanDecision.Passkey -> PasskeyBody(decision, format, context, copy)
+                is ScanDecision.DisplayOnly -> DisplayOnlyBody(decision, format, copy)
             }
+        }
+    }
+}
+
+@Composable
+internal fun CopyActionButton(
+    label: String,
+    clipLabel: String,
+    text: String,
+    copy: (String, String) -> Unit,
+    outlined: Boolean = true,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+) {
+    var copied by remember(text) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(COPY_FEEDBACK_MILLIS)
+            copied = false
+        }
+    }
+    val onClick = {
+        copy(clipLabel, text)
+        copied = true
+    }
+    val content: @Composable () -> Unit = {
+        if (copied) {
+            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.padding(end = 6.dp))
+            Text("Copied")
+        } else {
+            Text(label)
+        }
+    }
+    if (outlined) {
+        OutlinedButton(onClick = onClick, modifier = modifier) { content() }
+    } else {
+        Button(onClick = onClick, modifier = modifier) { content() }
+    }
+}
+
+@Composable
+private fun CopyIconFieldRow(
+    label: String,
+    value: String,
+    displayValue: String = value,
+    clipLabel: String = label,
+    copy: (String, String) -> Unit,
+    monospace: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    var copied by remember(value) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(COPY_FEEDBACK_MILLIS)
+            copied = false
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = displayValue,
+                fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        trailing?.invoke()
+        IconButton(
+            onClick = {
+                copy(clipLabel, value)
+                copied = true
+            },
+        ) {
+            Icon(
+                imageVector = if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                contentDescription = if (copied) "Copied" else "Copy $label",
+                tint = if (copied) Color(0xFF4CAF50) else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WarningBanner(text: String) {
+    Surface(
+        color = WarningAmber.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Warning,
+                contentDescription = null,
+                tint = WarningAmber,
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
         }
     }
 }
@@ -88,27 +226,116 @@ fun ResultSheet(
 @Composable
 private fun OpenableUrlBody(
     url: ScanDecision.OpenableUrl,
+    format: CodeFormat?,
     viewModel: ScanViewModel,
     context: Context,
     copy: (String, String) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    var showOpenConfirm by remember { mutableStateOf(false) }
-    var pendingDisclosure by remember { mutableStateOf<Settings.Provider?>(null) }
+    var showOpenConfirm by remember(url) { mutableStateOf(false) }
+    var pendingDisclosure by remember(url) { mutableStateOf<Settings.Provider?>(null) }
+    var stripTracking by remember(url) { mutableStateOf(false) }
+
+    val security = remember(url) { UrlInspector.inspect(url) }
+    val activeUrl = if (stripTracking && security.cleanedUrl != null) {
+        security.cleanedUrl!!
+    } else {
+        url.url
+    }
 
     Text("Scanned URL", style = MaterialTheme.typography.titleMedium)
-    Text(url.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+    FormatCaption(format)
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "Destination domain",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = buildAnnotatedString {
+                    if (security.subdomainPrefix != null) {
+                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                            append(security.subdomainPrefix)
+                            append('.')
+                        }
+                    }
+                    withStyle(
+                        SpanStyle(
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    ) {
+                        append(security.registrableDomain)
+                    }
+                },
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.titleMedium,
+            )
+        }
+    }
+
+    Text(activeUrl, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+
     if (url.hostUnicode != url.hostAscii) {
-        Text(
-            "Unicode host: ${url.hostUnicode}",
-            fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall,
+        WarningBanner(
+            "Internationalized domain (IDN). Check both forms to spot lookalike characters:\n" +
+                "Unicode: ${url.hostUnicode}\nPunycode: ${url.hostAscii}",
         )
-        Text(
-            "Punycode host: ${url.hostAscii}",
-            fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall,
+    }
+
+    if (security.isCleartextHttp) {
+        WarningBanner("Unencrypted HTTP link. Traffic is not protected by TLS.")
+    }
+
+    if (security.isShortener && security.shortenerHost != null) {
+        WarningBanner(
+            "URL shortener (${security.shortenerHost}). The final destination is hidden; consider " +
+                "checking it with urlscan.io before opening.",
         )
+    }
+
+    if (security.cleanedUrl != null) {
+        val sample = security.strippedParams.take(3).joinToString(", ")
+        val extra = if (security.strippedParams.size > 3) " (+${security.strippedParams.size - 3})" else ""
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "Strip ${security.strippedParams.size} tracking parameter" +
+                            if (security.strippedParams.size == 1) "" else "s",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "$sample$extra (for open & copy; reputation checks still inspect the scanned URL)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = stripTracking,
+                    onCheckedChange = { stripTracking = it },
+                )
+            }
+        }
     }
 
     val virusTotal = (viewModel.virusTotalState as? ProviderState.Done)
@@ -138,7 +365,7 @@ private fun OpenableUrlBody(
     }
 
     val open: () -> Unit = {
-        if (!Handoff.openInBrowser(context, url.url)) {
+        if (!Handoff.openInBrowser(context, activeUrl)) {
             viewModel.showNotice("No browser is available to open this URL.")
         }
     }
@@ -202,7 +429,7 @@ private fun OpenableUrlBody(
             val result = outcome as ProviderOutcome.VirusTotal
             when {
                 result.malicious > 0 -> Color.Red
-                result.suspicious > 0 -> Color(0xFFFFC107)
+                result.suspicious > 0 -> WarningAmber
                 else -> Color(0xFF4CAF50)
             }
         },
@@ -268,7 +495,7 @@ private fun OpenableUrlBody(
         doneColor = { outcome ->
             // Amber for a miss, never green: URLhaus is a known-malware lookup, and "not listed"
             // is not the same as clean.
-            if ((outcome as ProviderOutcome.Urlhaus).listed) Color.Red else Color(0xFFFFC107)
+            if ((outcome as ProviderOutcome.Urlhaus).listed) Color.Red else WarningAmber
         },
     ) { outcome ->
         val urlhaus = outcome as ProviderOutcome.Urlhaus
@@ -281,12 +508,13 @@ private fun OpenableUrlBody(
         }
     }
 
-    OutlinedButton(
-        onClick = { copy("Scanned URL", url.url) },
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text("Copy URL")
-    }
+    CopyActionButton(
+        label = if (stripTracking && security.cleanedUrl != null) "Copy clean URL" else "Copy URL",
+        clipLabel = "Scanned URL",
+        text = activeUrl,
+        copy = copy,
+        outlined = true,
+    )
 
     TextButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
         Text("Add or change provider keys in Settings")
@@ -360,14 +588,26 @@ private fun ProviderStatusLine(
 }
 
 @Composable
+private fun FormatCaption(format: CodeFormat?) {
+    if (format == null || format == CodeFormat.UNKNOWN) return
+    Text(
+        text = format.label,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
 private fun PasskeyBody(
     decision: ScanDecision.Passkey,
+    format: CodeFormat?,
     context: Context,
     copy: (String, String) -> Unit,
 ) {
-    var handoffFailed by remember { mutableStateOf(false) }
+    var handoffFailed by remember(decision.fidoUri) { mutableStateOf(false) }
 
     Text("Passkey", style = MaterialTheme.typography.titleMedium)
+    FormatCaption(format)
     Text(decision.fidoUri, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
     Text(
         "BokyQR does not talk CTAP, BLE or the hybrid tunnel. It hands this FIDO URI to whatever app " +
@@ -390,27 +630,189 @@ private fun PasskeyBody(
         )
     }
 
-    OutlinedButton(
-        onClick = { copy("Passkey URI", decision.fidoUri) },
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text("Copy")
-    }
+    CopyActionButton(
+        label = "Copy",
+        clipLabel = "Passkey URI",
+        text = decision.fidoUri,
+        copy = copy,
+        outlined = true,
+    )
 }
 
 @Composable
 private fun DisplayOnlyBody(
     decision: ScanDecision.DisplayOnly,
+    format: CodeFormat?,
     copy: (String, String) -> Unit,
 ) {
-    Text("Text", style = MaterialTheme.typography.titleMedium)
-    Text(decision.text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
-    Text(reasonText(decision.reason), style = MaterialTheme.typography.bodySmall)
-    OutlinedButton(
-        onClick = { copy("Scanned text", decision.text) },
+    val structured = remember(decision.text) { StructuredPayloadParser.parse(decision.text) }
+    val isNonQrBarcode = format != null && format != CodeFormat.QR_CODE && format != CodeFormat.UNKNOWN
+    var showRaw by remember(decision.text) { mutableStateOf(false) }
+
+    val title = when (structured) {
+        is StructuredPayload.Wifi -> "Wi-Fi network"
+        is StructuredPayload.Contact -> "Contact"
+        is StructuredPayload.OtpAuth -> "2FA authenticator key"
+        is StructuredPayload.Email -> "Email"
+        is StructuredPayload.Phone -> "Phone number"
+        is StructuredPayload.Sms -> "SMS message"
+        is StructuredPayload.Geo -> "Location coordinates"
+        null -> if (isNonQrBarcode) format.label else "Text"
+    }
+    Text(text = title, style = MaterialTheme.typography.titleMedium)
+    if (structured != null || !isNonQrBarcode) {
+        FormatCaption(format)
+    }
+
+    if (structured != null) {
+        StructuredPreviewCard(structured = structured, copy = copy)
+        Text(
+            "Shown as read-only text. BokyQR never connects to Wi-Fi, imports contacts, dials " +
+                "numbers, or registers 2FA tokens automatically.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(onClick = { showRaw = !showRaw }) {
+            Text(if (showRaw) "Hide raw payload" else "Show raw payload")
+        }
+        if (showRaw) {
+            Text(decision.text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+        }
+        CopyActionButton(
+            label = "Copy raw",
+            clipLabel = if (isNonQrBarcode) "Scanned barcode" else "Scanned text",
+            text = decision.text,
+            copy = copy,
+            outlined = true,
+        )
+    } else {
+        Text(decision.text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+        Text(reasonText(decision.reason), style = MaterialTheme.typography.bodySmall)
+        CopyActionButton(
+            label = "Copy",
+            clipLabel = if (isNonQrBarcode) "Scanned barcode" else "Scanned text",
+            text = decision.text,
+            copy = copy,
+            outlined = true,
+        )
+    }
+}
+
+@Composable
+private fun StructuredPreviewCard(
+    structured: StructuredPayload,
+    copy: (String, String) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+        shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Text("Copy")
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when (structured) {
+                is StructuredPayload.Wifi -> {
+                    var revealPassword by remember(structured) { mutableStateOf(false) }
+                    CopyIconFieldRow("Network (SSID)", structured.ssid, copy = copy)
+                    CopyIconFieldRow("Security", structured.security, copy = copy)
+                    structured.password?.let { pwd ->
+                        val masked = "•".repeat(pwd.length.coerceIn(8, 16))
+                        CopyIconFieldRow(
+                            label = "Password",
+                            value = pwd,
+                            displayValue = if (revealPassword) pwd else masked,
+                            clipLabel = "Wi-Fi password",
+                            copy = copy,
+                            monospace = revealPassword,
+                            trailing = {
+                                IconButton(onClick = { revealPassword = !revealPassword }) {
+                                    Icon(
+                                        imageVector = if (revealPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (revealPassword) "Hide password" else "Show password",
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    if (structured.hidden) {
+                        Text(
+                            "Hidden SSID",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                is StructuredPayload.Contact -> {
+                    structured.name?.let { CopyIconFieldRow("Name", it, copy = copy) }
+                    structured.org?.let { CopyIconFieldRow("Organization", it, copy = copy) }
+                    structured.title?.let { CopyIconFieldRow("Title", it, copy = copy) }
+                    structured.phones.forEach { CopyIconFieldRow("Phone", it, copy = copy) }
+                    structured.emails.forEach { CopyIconFieldRow("Email", it, copy = copy) }
+                    structured.urls.forEach { CopyIconFieldRow("URL", it, copy = copy, monospace = true) }
+                    structured.note?.let { CopyIconFieldRow("Note", it, copy = copy) }
+                }
+                is StructuredPayload.OtpAuth -> {
+                    var revealSecret by remember(structured) { mutableStateOf(false) }
+                    WarningBanner("2FA secret key — keep private. Never share this secret with anyone.")
+                    CopyIconFieldRow("Account (${structured.otpType})", structured.label, copy = copy)
+                    structured.issuer?.let { CopyIconFieldRow("Issuer", it, copy = copy) }
+                    structured.secret?.let { secret ->
+                        val masked = "•".repeat(secret.length.coerceIn(8, 16))
+                        CopyIconFieldRow(
+                            label = "Secret",
+                            value = secret,
+                            displayValue = if (revealSecret) secret else masked,
+                            clipLabel = "2FA secret",
+                            copy = copy,
+                            monospace = true,
+                            trailing = {
+                                IconButton(onClick = { revealSecret = !revealSecret }) {
+                                    Icon(
+                                        imageVector = if (revealSecret) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (revealSecret) "Hide secret" else "Show secret",
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    val details = listOfNotNull(
+                        structured.algorithm,
+                        structured.digits?.let { "$it digits" },
+                        structured.period?.let { "${it}s" },
+                    ).joinToString(" · ")
+                    if (details.isNotEmpty()) {
+                        Text(
+                            text = details,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                is StructuredPayload.Email -> {
+                    if (structured.to.isNotEmpty()) CopyIconFieldRow("To", structured.to, copy = copy)
+                    structured.subject?.let { CopyIconFieldRow("Subject", it, copy = copy) }
+                    structured.body?.let { CopyIconFieldRow("Body", it, copy = copy) }
+                }
+                is StructuredPayload.Phone -> {
+                    CopyIconFieldRow("Phone number", structured.number, copy = copy)
+                }
+                is StructuredPayload.Sms -> {
+                    if (structured.number.isNotEmpty()) CopyIconFieldRow("Number", structured.number, copy = copy)
+                    structured.message?.let { CopyIconFieldRow("Message", it, copy = copy) }
+                }
+                is StructuredPayload.Geo -> {
+                    CopyIconFieldRow(
+                        label = "Coordinates",
+                        value = "${structured.latitude}, ${structured.longitude}",
+                        copy = copy,
+                        monospace = true,
+                    )
+                    structured.query?.let { CopyIconFieldRow("Label", it, copy = copy) }
+                }
+            }
+        }
     }
 }
 

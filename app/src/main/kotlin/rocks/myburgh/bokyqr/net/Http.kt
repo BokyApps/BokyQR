@@ -2,12 +2,14 @@ package rocks.myburgh.bokyqr.net
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import kotlin.math.min
 
 /**
  * The only place in the app that talks to the network, and it only ever talks to the three
@@ -38,6 +40,7 @@ internal val HttpResult.isRedirect: Boolean get() = code in 300..399
 internal object Http {
 
     private const val TIMEOUT_MILLIS = 20_000
+    private const val CHUNK_BYTES = 8_192
 
     /** Hard ceiling on a response body. 1 MiB is far above any real provider response. */
     const val MAX_BODY_BYTES: Int = 1_048_576
@@ -111,20 +114,25 @@ internal object Http {
     /**
      * Reads [stream] as UTF-8, refusing to buffer more than [MAX_BODY_BYTES].
      *
-     * Reads at most one byte past the cap: the extra byte is the proof that the body really is
-     * over-long, and it is the reason to stop instead of quietly returning a truncated payload.
+     * Reads in 8 KiB chunks rather than eagerly allocating a 1 MiB buffer for small JSON replies,
+     * and reads at most one byte past the cap to prove an over-long body rather than truncating.
      * Throws [IOException] on an over-long or unreadable body. The stream is always closed and
      * the bytes are never logged.
      */
-    private fun readCapped(stream: InputStream?): String {
+    internal fun readCapped(stream: InputStream?): String {
         if (stream == null) return ""
-        val buffer = ByteArray(MAX_BODY_BYTES)
+        val chunk = ByteArray(CHUNK_BYTES)
+        val out = ByteArrayOutputStream(CHUNK_BYTES)
         var total = 0
         stream.use { input ->
             while (total < MAX_BODY_BYTES) {
-                val read = input.read(buffer, total, MAX_BODY_BYTES - total)
+                val maxToRead = min(CHUNK_BYTES, MAX_BODY_BYTES - total)
+                val read = input.read(chunk, 0, maxToRead)
                 if (read < 0) break
-                total += read
+                if (read > 0) {
+                    out.write(chunk, 0, read)
+                    total += read
+                }
             }
             if (total == MAX_BODY_BYTES && input.read() != -1) {
                 throw IOException(
@@ -132,6 +140,6 @@ internal object Http {
                 )
             }
         }
-        return String(buffer, 0, total, StandardCharsets.UTF_8)
+        return out.toString(StandardCharsets.UTF_8.name())
     }
 }

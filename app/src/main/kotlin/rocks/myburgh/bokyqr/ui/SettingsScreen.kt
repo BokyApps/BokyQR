@@ -6,15 +6,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -61,6 +65,9 @@ fun SettingsScreen(viewModel: ScanViewModel, onBack: () -> Unit) {
     var urlscan by remember { mutableStateOf(secrets?.urlscanApiKey.orEmpty()) }
     var urlhaus by remember { mutableStateOf(secrets?.urlhausAuthKey.orEmpty()) }
     var gallery by remember { mutableStateOf(viewModel.galleryImportEnabled) }
+    var haptic by remember { mutableStateOf(viewModel.hapticFeedbackEnabled) }
+    var history by remember { mutableStateOf(viewModel.historyEnabled) }
+    var confirmClearHistory by remember { mutableStateOf(false) }
     var virusTotalSaved by remember { mutableStateOf(false) }
     var urlscanSaved by remember { mutableStateOf(false) }
     var urlhausSaved by remember { mutableStateOf(false) }
@@ -95,11 +102,17 @@ fun SettingsScreen(viewModel: ScanViewModel, onBack: () -> Unit) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.refreshHasStoredHistory()
+    }
+
     SecureWindow()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -178,12 +191,14 @@ fun SettingsScreen(viewModel: ScanViewModel, onBack: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
         )
 
+        Text("Scanner & Privacy", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("Import QR from gallery", style = MaterialTheme.typography.bodyLarge)
+            Text("Import image from gallery", style = MaterialTheme.typography.bodyLarge)
             Switch(
                 checked = gallery,
                 onCheckedChange = {
@@ -193,9 +208,76 @@ fun SettingsScreen(viewModel: ScanViewModel, onBack: () -> Unit) {
             )
         }
         Text(
-            "Uses the Android photo picker only. No photo or media permission is requested. On by " +
-                "default; when off, the gallery button is hidden and the picker never opens.",
+            "Uses the Android photo picker and Share sheet only. No photo or media permission is " +
+                "requested. On by default; when off, the gallery button is hidden and shared images are ignored.",
             style = MaterialTheme.typography.bodySmall,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Vibrate on scan", style = MaterialTheme.typography.bodyLarge)
+            Switch(
+                checked = haptic,
+                onCheckedChange = {
+                    haptic = it
+                    viewModel.setHapticFeedbackEnabled(it)
+                },
+            )
+        }
+        Text(
+            "Gives a short haptic pulse when a QR code or barcode is decoded.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Save local scan history", style = MaterialTheme.typography.bodyLarge)
+            Switch(
+                checked = history,
+                onCheckedChange = {
+                    history = it
+                    viewModel.setHistoryEnabled(it)
+                },
+            )
+        }
+        Text(
+            "Off by default. When enabled, recent scans (up to 100) are stored encrypted on this " +
+                "device, excluded from backups, and never uploaded.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        if (history || viewModel.historyItems.isNotEmpty() || viewModel.hasStoredHistory) {
+            OutlinedButton(
+                onClick = { confirmClearHistory = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Clear saved history")
+            }
+        }
+    }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHistory = false },
+            title = { Text("Clear saved history?") },
+            text = { Text("All saved scan records will be permanently removed from this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClearHistory = false
+                        viewModel.clearHistory()
+                    },
+                ) { Text("Clear") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) { Text("Cancel") }
+            },
         )
     }
 }

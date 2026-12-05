@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import rocks.myburgh.bokyqr.data.Secrets
+import rocks.myburgh.bokyqr.generator.QrEncoder
 
 /**
  * Almost inert.
@@ -23,6 +24,7 @@ class BokyApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            QrEncoder.clearSharedCache(this@BokyApp)
             Secrets.getOrNull(this@BokyApp)
         }
     }

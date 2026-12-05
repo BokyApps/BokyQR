@@ -22,6 +22,17 @@ fun virusTotalUrlId(url: String): String =
  */
 fun confirmBeforeOpen(malicious: Int, suspicious: Int): Boolean = malicious > 0 || suspicious > 0
 
+/** Maximum number of encrypted history records retained when history saving is enabled. */
+const val MAX_HISTORY_ITEMS: Int = 100
+
+/**
+ * Whether local scan history recording may run.
+ *
+ * `false` by default and whenever the setting is off: no scan payload is written to disk unless
+ * the user explicitly opts in.
+ */
+fun historyRecordingAllowed(settingEnabled: Boolean): Boolean = settingEnabled
+
 /**
  * Whether the "Import QR from gallery" action may run.
  *

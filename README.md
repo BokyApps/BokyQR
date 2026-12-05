@@ -1,10 +1,30 @@
 # BokyQR
 
-A QR scanner for Android that treats a scanned code as data, never as an instruction.
+A QR and barcode scanner for Android that treats a scanned code as data, never as an instruction.
 
-Point the camera at a QR code, get the payload back, and read it. Only two things are ever
-launched, and both are ones you tap deliberately. Everything else is shown to you as inert text
-with a copy button.
+Point the camera at a QR code or barcode (Aztec, Data Matrix, PDF417, EAN-13, EAN-8, UPC-A, UPC-E,
+Code 128, Code 39, Code 93, Codabar, ITF), get the payload back, and read it. Only two things are
+ever launched, and both are ones you tap deliberately. Everything else is shown to you as inert
+text with a copy button.
+
+## Features & UX
+
+* **Optics & speed:** Immediate camera preview startup, 1280×720 analysis resolution, pinch-to-zoom,
+  tap-to-focus, front/back lens switch, torch toggle, haptic scan feedback, center-prioritized
+  multi-code selection, inverted (white-on-dark) scanning, and ML Kit auto-zoom on `play`.
+* **System integration:** Quick Settings tile (*Scan code*) and Share-to-BokyQR (`image/*`) via the
+  Android Share sheet (governed by the gallery-import setting).
+* **URL security anatomy:** Highlights the registrable domain to expose subdomain spoofing, warns
+  on unencrypted `http://`, IDN/punycode mismatches, and known URL shorteners, and offers one-tap
+  tracking parameter stripping (`utm_*`, `fbclid`, `gclid`, etc.) while keeping reputation lookups
+  over the exact scanned bytes.
+* **Read-only structured previews:** Safely parses Wi-Fi (`WIFI:`), vCard / MECARD, `otpauth://`
+  (with masked 2FA secrets), `mailto:`, `tel:`, `sms:`, and `geo:` codes into copyable fields
+  without ever auto-connecting or auto-launching.
+* **Offline QR generator:** Create and share Text/URL or Wi-Fi QR codes completely offline.
+* **In-memory batch mode & opt-in encrypted history:** Scan sequences into an in-memory batch
+  session with plain-text or RFC 4180 CSV copy, or opt into Keystore-encrypted local history
+  (off by default, excluded from backups).
 
 ## Bring your own key
 
@@ -58,10 +78,10 @@ you meant by hand. The rule lives in `PayloadPolicy` and is covered by `Classify
 
 ## Flavors
 
-| Flavor | Scanner | Google runtime |
-| --- | --- | --- |
-| `fdroid` | ZXing only | None. No ML Kit, no Play Services, no Firebase. |
-| `play` | ML Kit, **on-device barcode model bundled in the APK** | `play-services-tasks` only. **No Firebase. No ClearCut transport (datatransport).** |
+| Flavor | Scanner | QR generation | Google runtime |
+| --- | --- | --- | --- |
+| `fdroid` | ZXing only | ZXing (`QRCodeWriter` in `main`) | None. No ML Kit, no Play Services, no Firebase. |
+| `play` | ML Kit, **on-device barcode model bundled in the APK** | ZXing (`QRCodeWriter` in `main`) | `play-services-tasks` only. **No Firebase. No ClearCut transport (datatransport).** |
 
 ### What the play flavor excludes, and why it is targeted
 

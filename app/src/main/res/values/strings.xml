@@ -7,13 +7,16 @@
 <resources>
     <string name="app_name">BokyQR</string>
 
-    <string name="camera_permission_rationale">BokyQR needs the camera to scan a QR code.</string>
+    <string name="camera_permission_rationale">BokyQR needs the camera to scan a QR code or barcode.</string>
     <string name="camera_permission_grant">Grant camera permission</string>
     <string name="camera_permission_permanently_denied_title">Camera permission is turned off</string>
     <string name="camera_permission_permanently_denied_body">Android will not ask again. Open BokyQR\'s app settings and allow Camera, then come back here.</string>
     <string name="camera_permission_open_settings">Open app settings</string>
 
     <string name="gallery_unreadable">That image could not be read.</string>
-    <string name="gallery_no_code">No QR code was found in that image.</string>
+    <string name="gallery_no_code">No QR code or barcode was found in that image.</string>
     <string name="gallery_disabled">Gallery import is turned off in Settings.</string>
+
+    <string name="qs_tile_label">Scan code</string>
+    <string name="share_qr_chooser">Share QR code</string>
 </resources>

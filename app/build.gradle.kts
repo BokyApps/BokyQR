@@ -160,7 +160,11 @@ dependencies {
     "playImplementation"(libs.mlkit.barcode.scanning) {
         exclude(group = "com.google.android.datatransport", module = "transport-backend-cct")
     }
-    "fdroidImplementation"(libs.zxing.core)
+    // Pure-Java ZXing is used in `main` for offline QR generation on both flavors, and in `fdroid`
+    // as the sole barcode/QR scanner (no ML Kit, no Play Services, no Firebase).
+    implementation(libs.zxing.core)
+
+    testImplementation(libs.junit4)
 }
 
 // The fdroid flavor must never ship ML Kit, Play Services or Firebase, directly or transitively.

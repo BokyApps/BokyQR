@@ -20,6 +20,16 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_GALLERY, true)
         set(value) = prefs.edit().putBoolean(KEY_GALLERY, value).apply()
 
+    /** Short haptic tick on decode. On by default. */
+    var hapticFeedbackEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HAPTIC, true)
+        set(value) = prefs.edit().putBoolean(KEY_HAPTIC, value).apply()
+
+    /** Encrypted on-device scan history. Off by default for zero-trace scanning. */
+    var historyEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HISTORY, false)
+        set(value) = prefs.edit().putBoolean(KEY_HISTORY, value).apply()
+
     /** True once the user has accepted that a provider will receive the full URL. */
     fun isProviderDisclosureAccepted(provider: Provider): Boolean =
         prefs.getBoolean(disclosureKey(provider), false)
@@ -35,5 +45,7 @@ class Settings(context: Context) {
     private companion object {
         const val FILE_NAME = "bokyqr_settings"
         const val KEY_GALLERY = "gallery_import_enabled"
+        const val KEY_HAPTIC = "haptic_feedback_enabled"
+        const val KEY_HISTORY = "history_enabled"
     }
 }

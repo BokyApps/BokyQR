@@ -1,7 +1,9 @@
 package rocks.myburgh.bokyqr.scan
 
 import android.app.Application
+import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -10,9 +12,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import rocks.myburgh.bokyqr.core.HistoryRecord
 import rocks.myburgh.bokyqr.core.PayloadPolicy
 import rocks.myburgh.bokyqr.core.ScanDecision
+import rocks.myburgh.bokyqr.core.historyRecordingAllowed
+import rocks.myburgh.bokyqr.data.HistoryStore
 import rocks.myburgh.bokyqr.data.Secrets
 import rocks.myburgh.bokyqr.data.Settings
 import rocks.myburgh.bokyqr.net.ProviderException
@@ -20,6 +27,7 @@ import rocks.myburgh.bokyqr.net.ProviderOutcome
 import rocks.myburgh.bokyqr.net.UrlhausClient
 import rocks.myburgh.bokyqr.net.UrlscanClient
 import rocks.myburgh.bokyqr.net.VirusTotalClient
+import rocks.myburgh.bokyqr.scanner.CodeFormat
 
 /** State of one reputation provider the user may have tapped. */
 sealed interface ProviderState {
@@ -28,6 +36,13 @@ sealed interface ProviderState {
     data class Done(val outcome: ProviderOutcome) : ProviderState
     data class Failed(val message: String) : ProviderState
 }
+
+/** One item captured in-memory during a batch scanning session. */
+data class BatchScanItem(
+    val id: Long,
+    val payload: String,
+    val format: CodeFormat,
+)
 
 /**
  * Holds the current `:core` decision and the state of the three optional reputation providers.
@@ -42,6 +57,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     // AndroidViewModel's own `application` property would be shadowed by it.
     private val app: Application = application
     private val settings = Settings(app)
+    private val historyMutex = Mutex()
+    private var nextBatchId: Long = 1L
 
     /**
      * The in-flight provider call for each provider, if any. A tap on a provider that is already
@@ -51,6 +68,10 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     private val providerJobs = mutableMapOf<Settings.Provider, Job>()
 
     var decision: ScanDecision? by mutableStateOf(null)
+        private set
+
+    /** Display-only symbology of the currently shown scan, e.g. QR code, EAN-13, Code 128. */
+    var scannedFormat: CodeFormat? by mutableStateOf(null)
         private set
 
     /** True while the result sheet is up, which is exactly when the analyzer is paused. */
@@ -67,13 +88,77 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     var urlhausState: ProviderState by mutableStateOf(ProviderState.Idle)
         private set
 
+    var batchMode: Boolean by mutableStateOf(false)
+        private set
+
+    var batchItems: List<BatchScanItem> by mutableStateOf(emptyList())
+        private set
+
+    private var _hapticFeedbackEnabled by mutableStateOf(settings.hapticFeedbackEnabled)
+    val hapticFeedbackEnabled: Boolean get() = _hapticFeedbackEnabled
+
+    private var _historyEnabled by mutableStateOf(settings.historyEnabled)
+    val historyEnabled: Boolean get() = _historyEnabled
+
+    var historyItems: List<HistoryRecord> by mutableStateOf(emptyList())
+        private set
+
+    var hasStoredHistory: Boolean by mutableStateOf(false)
+        private set
+
+    var pendingSharedImageUri: Uri? by mutableStateOf(null)
+        private set
+
+    var scanFeedbackCounter: Int by mutableIntStateOf(0)
+        private set
+
+    init {
+        if (historyRecordingAllowed(settings.historyEnabled)) {
+            loadHistory()
+        }
+    }
+
     /**
      * Called from the camera analyzer's executor thread, from a gallery coroutine, and from the
      * provider coroutines. Every one of those sets [decision] and the provider states, which are
      * Compose state, so this hops to the main thread and does nothing else there.
      */
-    fun onPayload(raw: String) = viewModelScope.launch {
+    fun onPayload(
+        raw: String,
+        format: CodeFormat = CodeFormat.UNKNOWN,
+        recordHistory: Boolean = true,
+    ) = viewModelScope.launch {
+        scanFeedbackCounter++
+        if (recordHistory && historyRecordingAllowed(settings.historyEnabled)) {
+            val record = HistoryRecord(raw, format.name, System.currentTimeMillis())
+            viewModelScope.launch {
+                historyMutex.withLock {
+                    if (!historyRecordingAllowed(settings.historyEnabled)) return@withLock
+                    val updated = withContext(Dispatchers.IO) {
+                        HistoryStore.getOrNull(app)?.append(record)
+                    }
+                    if (updated != null && historyRecordingAllowed(settings.historyEnabled)) {
+                        historyItems = updated
+                        hasStoredHistory = updated.isNotEmpty()
+                    }
+                }
+            }
+        }
+        if (batchMode && recordHistory) {
+            batchItems = listOf(BatchScanItem(nextBatchId++, raw, format)) + batchItems
+            return@launch
+        }
+        openDecision(raw, format)
+    }
+
+    /** Opens a previously scanned batch or history item in the result sheet without re-recording it. */
+    fun inspectPayload(raw: String, format: CodeFormat = CodeFormat.UNKNOWN) = viewModelScope.launch {
+        openDecision(raw, format)
+    }
+
+    private fun openDecision(raw: String, format: CodeFormat) {
         decision = PayloadPolicy.classify(raw)
+        scannedFormat = format
         cancelProviders()
         virusTotalState = ProviderState.Idle
         urlscanState = ProviderState.Idle
@@ -98,6 +183,101 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearNotice() {
         notice = null
+    }
+
+    // -- Batch mode --------------------------------------------------------------------------
+
+    fun toggleBatchMode() {
+        batchMode = !batchMode
+    }
+
+    fun removeBatchItem(id: Long) {
+        batchItems = batchItems.filterNot { it.id == id }
+    }
+
+    fun clearBatch() {
+        batchItems = emptyList()
+    }
+
+    // -- Shared image ------------------------------------------------------------------------
+
+    fun onSharedImage(uri: Uri) {
+        pendingSharedImageUri = uri
+    }
+
+    fun consumeSharedImage(): Uri? {
+        val current = pendingSharedImageUri
+        pendingSharedImageUri = null
+        return current
+    }
+
+    // -- Haptic & History settings -----------------------------------------------------------
+
+    fun setHapticFeedbackEnabled(enabled: Boolean) {
+        settings.hapticFeedbackEnabled = enabled
+        _hapticFeedbackEnabled = enabled
+    }
+
+    fun setHistoryEnabled(enabled: Boolean) {
+        settings.historyEnabled = enabled
+        _historyEnabled = enabled
+        if (enabled) {
+            loadHistory()
+        } else {
+            historyItems = emptyList()
+            refreshHasStoredHistory()
+        }
+    }
+
+    fun refreshHasStoredHistory() {
+        viewModelScope.launch {
+            historyMutex.withLock {
+                val exists = withContext(Dispatchers.IO) {
+                    HistoryStore.getOrNull(app)?.hasRecords() ?: false
+                }
+                hasStoredHistory = exists
+            }
+        }
+    }
+
+    fun loadHistory() {
+        viewModelScope.launch {
+            historyMutex.withLock {
+                val loaded = withContext(Dispatchers.IO) {
+                    HistoryStore.getOrNull(app)?.readAll() ?: emptyList()
+                }
+                historyItems = loaded
+                hasStoredHistory = loaded.isNotEmpty()
+            }
+        }
+    }
+
+    fun deleteHistoryItem(record: HistoryRecord) {
+        viewModelScope.launch {
+            historyMutex.withLock {
+                val updated = withContext(Dispatchers.IO) {
+                    HistoryStore.getOrNull(app)?.deleteAt(record.timestampMillis, record.payload)
+                }
+                if (updated != null) {
+                    historyItems = updated
+                    hasStoredHistory = updated.isNotEmpty()
+                }
+            }
+        }
+    }
+
+    fun clearHistory() {
+        historyItems = emptyList()
+        hasStoredHistory = false
+        viewModelScope.launch {
+            historyMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    HistoryStore.getOrNull(app)?.clear()
+                }
+                historyItems = emptyList()
+                hasStoredHistory = false
+            }
+        }
     }
 
     // -- Gallery setting ---------------------------------------------------------------------

@@ -137,4 +137,13 @@ class ClassifyUrlTest {
         assertEquals(DisplayReason.WHITESPACE_INSIDE, displayOnly("hello world").reason)
         assertEquals(DisplayReason.BLANK, displayOnly("   ").reason)
     }
+
+    @Test
+    fun `typical barcode payloads are display only and keep exact text`() {
+        for (barcode in listOf("9780201379624", "012345678905", "CODE128-TEST-01")) {
+            val decision = displayOnly(barcode)
+            assertEquals(DisplayReason.MALFORMED, decision.reason)
+            assertEquals(barcode, decision.text)
+        }
+    }
 }

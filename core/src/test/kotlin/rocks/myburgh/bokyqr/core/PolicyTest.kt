@@ -29,4 +29,10 @@ class PolicyTest {
         assertTrue(galleryImportAllowed(true))
         assertFalse(galleryImportAllowed(false))
     }
+
+    @Test
+    fun `history recording mirrors the setting`() {
+        assertTrue(historyRecordingAllowed(true))
+        assertFalse(historyRecordingAllowed(false))
+    }
 }
